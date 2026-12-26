@@ -10,7 +10,7 @@ the agent logic can be exercised end-to-end anywhere (CI, a laptop) with real
 commands and real file state. It is not a mock: tasks really run, checkpoints
 really snapshot the tree, rollback really restores it.
 """
-import shutil, subprocess, tempfile, uuid
+import shutil, subprocess, tempfile, time, uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,6 +36,15 @@ class VirtaxBackend:
         self.memory_gib = memory_gib
         self._net = None
 
+    @staticmethod
+    def _unwrap_id(obj) -> str:
+        # SDK wait=True returns Arrived(machine=Placed(id=...)); unwrap it.
+        for attr in ("machine", "point", "disk"):
+            inner = getattr(obj, attr, None)
+            if inner is not None and hasattr(inner, "id"):
+                return inner.id
+        return obj.id if hasattr(obj, "id") else str(obj)
+
     # -- lifecycle -------------------------------------------------------
     def _network(self):
         if self._net is None:
@@ -52,10 +61,11 @@ class VirtaxBackend:
         machine = self.client.machine.create(
             start, cpus=self.cpus, memory=self.memory_gib * virtax.GiB,
             name=name, labels={"app": "checkpoint-agent"},
+            command=["sh", "-c", "sleep infinity"],  # image args become $0, harmless
             devices=[virtax.NetDevice(network=self._network().id,
                                       name="net0", egress=deny_all)],
             wait=True)
-        return machine.id if hasattr(machine, "id") else str(machine)
+        return self._unwrap_id(machine)
 
     def remove_machine(self, machine_id: str) -> None:
         try:
@@ -65,15 +75,21 @@ class VirtaxBackend:
         self.client.machine.remove(machine_id, disks="boot")
 
     def clone_from_point(self, point_id: str, name: str) -> str:
+        import virtax
         start = self.client.image.point(point_id)
+        deny_all = (virtax.Rule(action="deny", to="0.0.0.0/0"),
+                    virtax.Rule(action="deny", to="::/0"))
         machine = self.client.machine.create(
-            start, name=name, labels={"app": "checkpoint-agent"}, wait=True)
-        return machine.id if hasattr(machine, "id") else str(machine)
+            start, name=name, labels={"app": "checkpoint-agent"},
+            devices=[virtax.NetDevice(network=self._network().id,
+                                      name="net0", egress=deny_all)],
+            wait=True)
+        return self._unwrap_id(machine)
 
     # -- checkpoint ------------------------------------------------------
     def capture_point(self, machine_id: str, name: str) -> str:
         point = self.client.machine.capture(machine_id, name=name, wait=True)
-        return point.id
+        return self._unwrap_id(point)
 
     def remove_point(self, point_id: str) -> None:
         self.client.point.remove(point_id)
@@ -83,8 +99,8 @@ class VirtaxBackend:
              timeout_s: int = 120) -> ExecResult:
         from datetime import timedelta
         out, err, code = [], [], None
-        cmd = self.client.inside.exec(
-            machine_id, command, timeout=timedelta(seconds=timeout_s))
+        cmd = self._retry(lambda: self.client.inside.exec(
+            machine_id, command, timeout=timedelta(seconds=timeout_s)))
         for event in cmd:
             kind = type(event).__name__
             if kind == "Output":
@@ -97,13 +113,27 @@ class VirtaxBackend:
                           b"".join(out).decode(errors="replace"),
                           b"".join(err).decode(errors="replace"))
 
+    def _retry(self, fn, tries=30):
+        # A freshly arrived machine's init may need a moment before fs/exec.
+        for i in range(tries):
+            try:
+                return fn()
+            except Exception as e:
+                if i == tries - 1 or type(e).__name__ not in ("Unavailable", "Conflict"):
+                    raise
+                time.sleep(1)
+
     def write_file(self, machine_id: str, path: str, data: bytes) -> None:
-        self.client.fs.write(machine_id, path, data)
+        self._retry(lambda: self.client.fs.write(machine_id, path, data))
 
     def read_file(self, machine_id: str, path: str) -> bytes:
         chunks = []
-        for part in self.client.fs.read(machine_id, path):
-            chunks.append(part.bytes if hasattr(part, "bytes") else bytes(part))
+        for part in self._retry(lambda: list(self.client.fs.read(machine_id, path))):
+            # Stream: Entry first, then byte chunks, then a count.
+            if isinstance(part, (bytes, bytearray)):
+                chunks.append(bytes(part))
+            elif hasattr(part, "bytes"):
+                chunks.append(part.bytes)
         return b"".join(chunks)
 
     def set_egress(self, machine_id: str, allow: list[str]) -> None:
