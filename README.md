@@ -133,7 +133,19 @@ shapes (OCI boot, deny-all egress device, capture, point clone).
 
 - Local backend: fully exercised end-to-end (demo + tests above, real
   commands, real rollback).
-- Virtax backend: code-complete against SDK 0.1.21 signatures and
-  stub-tested. Live-cluster run pending cluster access on our granted
-  boxd machine — the demo command above is the exact run we will record.
+- Virtax backend: **verified live on a real virtax 0.1.21 cluster**
+  (single-node install on a granted boxd machine, 16 vCPU / 32 GiB,
+  kernel 6.18, 27 Dec 2026). Real output of `checkpoint-agent demo --virtax`:
+
+  ```
+  [boot] machine=mch_ef2e42e61f5d0afd12c5 egress=deny-all
+  [task] bad-fix verdict=FAIL -> rolled back, app.py=b'def add(a, b):\n    return a - b  # BUG\n'
+  [race] winner=real-fix
+  [evidence] 9 records, chain valid: True
+  ```
+
+  The live run also hardened the backend against real SDK behaviour:
+  `wait=True` returns an `Arrived` wrapper, OCI image args survive a
+  `command` override (keep-alive via `sh -c`), point clones must carry
+  the same net device, and `fs.read` streams Entry → bytes → count.
 - MIT licensed. No telemetry, no network calls except to your cluster.
